@@ -17,18 +17,18 @@ namespace nix {
 
 namespace {
 
-static std::string_view getS(const std::vector<Logger::Field> & fields, size_t n)
+static std::string_view getS(std::span<const Logger::Field> fields, size_t n)
 {
-    if (n >= fields.size() || fields[n].type != Logger::Field::tString)
+    if (n >= fields.size() || !std::holds_alternative<std::string>(fields[n]))
         throw Error("could not get expected log field of type 'string' at index %d", n);
-    return fields[n].s;
+    return std::get<std::string>(fields[n]);
 }
 
-static uint64_t getI(const std::vector<Logger::Field> & fields, size_t n)
+static uint64_t getI(std::span<const Logger::Field> fields, size_t n)
 {
-    if (n >= fields.size() || fields[n].type != Logger::Field::tInt)
+    if (n >= fields.size() || !std::holds_alternative<uint64_t>(fields[n]))
         throw Error("could not get expected log field of type 'int' at index %d", n);
-    return fields[n].i;
+    return std::get<uint64_t>(fields[n]);
 }
 
 static std::string_view storePathToName(std::string_view path)
@@ -237,7 +237,7 @@ public:
         Verbosity lvl,
         ActivityType type,
         const std::string & s,
-        const Fields & fields,
+        std::span<const Field> fields,
         ActivityId parent) override
     {
         auto state(state_.lock());
@@ -332,7 +332,7 @@ public:
         update(*state);
     }
 
-    void result(ActivityId act, ResultType type, const std::vector<Field> & fields) override
+    void result(ActivityId act, ResultType type, std::span<const Field> fields) override
     {
         auto state(state_.lock());
 
