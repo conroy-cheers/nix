@@ -107,6 +107,15 @@ public:
         const StorePathSet & references = StorePathSet(),
         RepairFlag repair = NoRepair) override;
 
+    std::optional<StorePath> addToStoreFromBase(
+        std::string_view name,
+        const StorePath & base,
+        const std::map<CanonPath, std::optional<SourcePath>> & replacements,
+        ContentAddressMethod method,
+        HashAlgorithm hashAlgo,
+        const StorePathSet & references,
+        RepairFlag repair) override;
+
     void addToStore(const ValidPathInfo & info, Source & nar, RepairFlag repair, CheckSigsFlag checkSigs) override;
 
     void

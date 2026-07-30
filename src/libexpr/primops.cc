@@ -2047,6 +2047,8 @@ static void prim_pathExists(EvalState & state, const PosIdx pos, Value ** args, 
         auto symlinkResolution = mustBeDir ? SymlinkResolution::Full : SymlinkResolution::Ancestors;
         auto path = state.realisePath(pos, arg, symlinkResolution);
 
+        state.recordEvalDependency(path);
+
         auto st = path.maybeLstat();
         auto exists = st && (!mustBeDir || st->type == SourceAccessor::tDirectory);
         v.mkBool(exists);
@@ -2153,6 +2155,7 @@ static RegisterPrimOp primop_dirOf({
 static void prim_readFile(EvalState & state, const PosIdx pos, Value ** args, Value & v)
 {
     auto path = state.realisePath(pos, *args[0]);
+    state.recordEvalDependency(path);
     auto s = path.readFile();
     if (s.find((char) 0) != std::string::npos)
         state.error<EvalError>("the contents of the file '%1%' cannot be represented as a Nix string", path)
@@ -2389,6 +2392,8 @@ static void prim_hashFile(EvalState & state, const PosIdx pos, Value ** args, Va
 
     auto path = state.realisePath(pos, *args[1]);
 
+    state.recordEvalDependency(path);
+
     v.mkString(hashString(*ha, path.readFile()).to_string(HashFormat::Base16, false), state.mem);
 }
 
@@ -2440,6 +2445,7 @@ static const Value & fileTypeToString(EvalState & state, SourceAccessor::Type ty
 static void prim_readFileType(EvalState & state, const PosIdx pos, Value ** args, Value & v)
 {
     auto path = state.realisePath(pos, *args[0], std::nullopt);
+    state.recordEvalDependency(path);
     /* Retrieve the directory entry type and stringize it. */
     v = fileTypeToString(state, path.lstat().type);
 }
@@ -2458,6 +2464,7 @@ static RegisterPrimOp primop_readFileType({
 static void prim_readDir(EvalState & state, const PosIdx pos, Value ** args, Value & v)
 {
     auto path = state.realisePath(pos, *args[0]);
+    state.recordEvalDependency(path, EvalDependencyKind::Directory);
 
     // Retrieve directory entries for all nodes in a directory.
     // This is similar to `getFileType` but is optimized to reduce system calls
@@ -2856,6 +2863,32 @@ static RegisterPrimOp primop_toFile({
 bool EvalState::callPathFilter(Value * filterFun, const SourcePath & path, PosIdx pos)
 {
     auto st = path.lstat();
+    auto cacheKey = std::pair{
+        static_cast<const Value *>(filterFun),
+        fmt("%d:%s", static_cast<int>(st.type), path.path.abs()),
+    };
+    if (incrementalEvaluationEnabled) {
+        if (auto cached = pathFilterCache.find(cacheKey); cached != pathFilterCache.end()) {
+            if (evalDependencies)
+                evalDependencies->merge(cached->second.dependencies);
+            return cached->second.result;
+        }
+    }
+
+    EvalDependencies dependencies;
+    EvalDependencies * previousDependencies = nullptr;
+    bool dependencyCollectorActive = false;
+    if (incrementalEvaluationEnabled) {
+        previousDependencies = beginCollectingEvalDependencies(dependencies);
+        dependencyCollectorActive = true;
+    }
+    Finally restoreDependencyCollector{[&]() {
+        if (dependencyCollectorActive) {
+            endCollectingEvalDependencies(previousDependencies);
+            if (previousDependencies)
+                previousDependencies->merge(dependencies);
+        }
+    }};
 
     /* Call the filter function.  The first argument is the path, the
        second is a string indicating the type of the file. */
@@ -2867,7 +2900,20 @@ bool EvalState::callPathFilter(Value * filterFun, const SourcePath & path, PosId
     Value res;
     callFunction(*filterFun, args, res, pos);
 
-    return forceBool(res, pos, "while evaluating the return value of the path filter function");
+    auto result = forceBool(res, pos, "while evaluating the return value of the path filter function");
+    if (incrementalEvaluationEnabled) {
+        endCollectingEvalDependencies(previousDependencies);
+        dependencyCollectorActive = false;
+        if (previousDependencies)
+            previousDependencies->merge(dependencies);
+        pathFilterCache.emplace(
+            std::move(cacheKey),
+            CachedPathFilterResult{
+                .result = result,
+                .dependencies = std::move(dependencies),
+            });
+    }
+    return result;
 }
 
 static void addPath(
@@ -2882,6 +2928,65 @@ static void addPath(
     const NixStringContext & context)
 {
     try {
+        state.recordEvalDependency(path, EvalDependencyKind::Recursive);
+
+        auto originalPath = path;
+        bool incrementalPath = false;
+        std::optional<StorePath> incrementalBase;
+        std::map<CanonPath, std::optional<SourcePath>> incrementalReplacements;
+
+        if (filterFun && !state.getPendingIncrementalChanges().empty()) {
+            auto previous = state.lookupIncrementalPathResult(path, pos, name, method.render());
+            auto physicalRoot = state.resolveIncrementalPhysicalPath(path);
+            std::shared_ptr<SourceAccessor> previousAccessor;
+            if (previous && physicalRoot) {
+                try {
+                    incrementalBase = state.store->parseStorePath(*previous);
+                    previousAccessor = state.store->getFSAccessor(*incrementalBase);
+                } catch (Error &) {
+                    incrementalBase.reset();
+                }
+            }
+
+            if (previousAccessor) {
+                bool usable = true;
+                std::map<CanonPath, std::optional<SourcePath>> replacements;
+                for (auto & changed : state.getPendingIncrementalChanges()) {
+                    auto relative = changed.lexically_normal().lexically_relative(physicalRoot->lexically_normal());
+                    if (relative.empty() || *relative.begin() == "..") {
+                        usable = false;
+                        break;
+                    }
+
+                    auto relativePath = CanonPath(relative.generic_string());
+                    auto oldStatus = previousAccessor->maybeLstat(relativePath);
+                    if (!oldStatus || oldStatus->type == SourceAccessor::tDirectory) {
+                        usable = false;
+                        break;
+                    }
+
+                    auto source = path / relativePath;
+                    auto newStatus = source.maybeLstat();
+                    if (newStatus && newStatus->type == SourceAccessor::tDirectory) {
+                        usable = false;
+                        break;
+                    }
+
+                    if (newStatus && state.callPathFilter(filterFun, source, pos))
+                        replacements.emplace(std::move(relativePath), std::move(source));
+                    else
+                        replacements.emplace(std::move(relativePath), std::nullopt);
+                }
+
+                if (usable) {
+                    incrementalReplacements = replacements;
+                    path = SourcePath(makeRewritingSourceAccessor(
+                        ref<SourceAccessor>(std::move(previousAccessor)), std::move(replacements)));
+                    incrementalPath = true;
+                }
+            }
+        }
+
         StorePathSet refs;
 
         if (path.accessor == state.rootFS && state.store->isInStore(path.path.abs()) && !context.empty()) {
@@ -2897,10 +3002,10 @@ static void addPath(
         }
 
         std::unique_ptr<PathFilter> filter;
-        if (filterFun)
+        if (filterFun && !incrementalPath)
             filter = std::make_unique<PathFilter>([&](const std::string & p) {
                 auto p2 = CanonPath(p);
-                return state.callPathFilter(filterFun, {path.accessor, p2}, pos);
+                return state.callPathFilter(filterFun, {originalPath.accessor, p2}, pos);
             });
 
         std::optional<StorePath> expectedStorePath;
@@ -2910,30 +3015,46 @@ static void addPath(
 
         if (!expectedHash || !state.store->isValidPath(*expectedStorePath)) {
             // FIXME: support refs in fetchToStore()?
-            auto dstPath = refs.empty() ? fetchToStore(
-                                              state.fetchSettings,
-                                              *state.store,
-                                              path.resolveSymlinks(),
-                                              settings.readOnlyMode ? FetchMode::DryRun : FetchMode::Copy,
-                                              name,
-                                              method,
-                                              filter.get(),
-                                              state.repair)
-                                        : state.store->addToStore(
-                                              name,
-                                              path.resolveSymlinks(),
-                                              method,
-                                              HashAlgorithm::SHA256,
-                                              refs,
-                                              filter ? *filter.get() : defaultPathFilter,
-                                              state.repair);
+            std::optional<StorePath> incrementalResult;
+            if (incrementalPath && incrementalBase && !settings.readOnlyMode)
+                incrementalResult = state.store->addToStoreFromBase(
+                    name, *incrementalBase, incrementalReplacements, method, HashAlgorithm::SHA256, refs, state.repair);
+            auto dstPath = incrementalResult ? *incrementalResult
+                           : refs.empty()    ? fetchToStore(
+                                                state.fetchSettings,
+                                                *state.store,
+                                                path.resolveSymlinks(),
+                                                settings.readOnlyMode ? FetchMode::DryRun : FetchMode::Copy,
+                                                name,
+                                                method,
+                                                filter.get(),
+                                                state.repair)
+                                          : state.store->addToStore(
+                                                name,
+                                                path.resolveSymlinks(),
+                                                method,
+                                                HashAlgorithm::SHA256,
+                                                refs,
+                                                filter ? *filter.get() : defaultPathFilter,
+                                                state.repair);
             if (expectedHash && expectedStorePath != dstPath)
                 state.error<EvalError>("store path mismatch in (possibly filtered) path added from '%s'", path)
                     .atPos(pos)
                     .debugThrow();
+            state.rememberIncrementalPathResult(
+                originalPath, pos, name, method.render(), filterFun, refs, state.store->printStorePath(dstPath));
             state.allowAndSetStorePathString(dstPath, v);
-        } else
+        } else {
+            state.rememberIncrementalPathResult(
+                originalPath,
+                pos,
+                name,
+                method.render(),
+                filterFun,
+                refs,
+                state.store->printStorePath(*expectedStorePath));
             state.allowAndSetStorePathString(*expectedStorePath, v);
+        }
     } catch (Error & e) {
         e.addTrace(state.positions[pos], "while adding path '%s'", path);
         throw;

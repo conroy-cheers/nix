@@ -95,6 +95,12 @@ cpuid = dependency('libcpuid', 'cpuid', required : false)
 configdata_priv.set('HAVE_LIBCPUID', cpuid.found().to_int())
 deps_private += cpuid
 
+llvm_jit = dependency('LLVM', version : '>= 16', required : get_option('llvm-jit'))
+configdata_priv.set('HAVE_LLVM_JIT', llvm_jit.found().to_int())
+# Meson's LLVM config-tool dependency cannot be emitted in Requires.private.
+# It is nevertheless a private implementation dependency of libnixexpr.
+deps_other += llvm_jit
+
 config_priv_h = configure_file(
   configuration : configdata_priv,
   output : 'expr-config-private.hh',
@@ -147,6 +153,7 @@ lexer_tab = custom_target(
 sources = files(
   'attr-path.cc',
   'attr-set.cc',
+  'bytecode.cc',
   'diagnose.cc',
   'eval-cache.cc',
   'eval-error.cc',
@@ -158,6 +165,7 @@ sources = files(
   'function-trace.cc',
   'get-drvs.cc',
   'json-to-value.cc',
+  'jit.cc',
   'nixexpr.cc',
   'paths.cc',
   'primops.cc',

@@ -701,6 +701,23 @@ public:
         RepairFlag repair = NoRepair);
 
     /**
+     * Add a content-addressed path by reusing an immutable store object and
+     * replacing a small number of non-directory entries. Stores that cannot
+     * perform this operation efficiently return `std::nullopt`.
+     */
+    virtual std::optional<StorePath> addToStoreFromBase(
+        std::string_view name,
+        const StorePath & base,
+        const std::map<CanonPath, std::optional<SourcePath>> & replacements,
+        ContentAddressMethod method = ContentAddressMethod::Raw::NixArchive,
+        HashAlgorithm hashAlgo = HashAlgorithm::SHA256,
+        const StorePathSet & references = StorePathSet(),
+        RepairFlag repair = NoRepair)
+    {
+        return std::nullopt;
+    }
+
+    /**
      * Copy the contents of a path to the store and register the
      * validity the resulting path, using a constant amount of
      * memory.

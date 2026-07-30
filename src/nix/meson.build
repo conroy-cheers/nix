@@ -94,6 +94,7 @@ nix_sources = [ config_priv_h ] + files(
   'edit.cc',
   'env.cc',
   'eval.cc',
+  'eval-jobs.cc',
   'flake-prefetch-inputs.cc',
   'flake.cc',
   'formatter.cc',

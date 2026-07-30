@@ -11,11 +11,14 @@
 #include "nix/util/util.hh"
 #include "nix/util/environment-variables.hh"
 #include "nix/store/store-api.hh"
+#include "nix/store/globals.hh"
 #include "nix/store/derivations.hh"
 #include "nix/store/downstream-placeholder.hh"
 #include "nix/expr/eval-inline.hh"
 #include "nix/store/filetransfer.hh"
 #include "nix/expr/function-trace.hh"
+#include "nix/expr/bytecode.hh"
+#include "nix/expr/jit.hh"
 #include "nix/store/profiles.hh"
 #include "nix/expr/print.hh"
 #include "nix/fetchers/filtering-source-accessor.hh"
@@ -209,10 +212,7 @@ PosIdx Value::determinePos(const PosIdx pos) const
 
 bool Value::isTrivial() const
 {
-    return !isa<tApp, tPrimOpApp>()
-           && (!isa<tThunk>()
-               || (dynamic_cast<ExprAttrs *>(thunk().expr) && ((ExprAttrs *) thunk().expr)->dynamicAttrs->empty())
-               || dynamic_cast<ExprLambda *>(thunk().expr) || dynamic_cast<ExprList *>(thunk().expr));
+    return !isa<tApp, tPrimOpApp>() && (!isa<tThunk>() || thunk().expr->isTrivialExpr());
 }
 
 static Symbol getName(const AttrName & name, EvalState & state, Env & env)
@@ -383,9 +383,28 @@ EvalState::EvalState(
     case EvalProfilerMode::disabled:
         break;
     }
+
+    switch (settings.evalCompilerMode) {
+    case EvalCompilerMode::off:
+    case EvalCompilerMode::bytecode:
+        break;
+    case EvalCompilerMode::jit:
+        if (!bytecodeJitAvailable())
+            throw Error("eval-compiler is set to 'jit', but this Nix build has no LLVM JIT support");
+        bytecodeJit = std::make_unique<BytecodeJit>();
+        break;
+    case EvalCompilerMode::auto_:
+        if (bytecodeJitAvailable())
+            bytecodeJit = std::make_unique<BytecodeJit>();
+        break;
+    }
+    bytecodeStatisticsEnabled = !settings.evalCompilerStatsFile.get().empty();
 }
 
-EvalState::~EvalState() {}
+EvalState::~EvalState()
+{
+    writeBytecodeStatistics(*this);
+}
 
 void EvalState::allowPathLegacy(const std::string & path)
 {
@@ -1136,7 +1155,7 @@ struct ExprParseFile : Expr, gc
 
             // Enforce that 'flake.nix' is a direct attrset, not a
             // computation.
-            if (mustBeTrivial && !(dynamic_cast<ExprAttrs *>(e)))
+            if (mustBeTrivial && !e->isDirectAttrSet())
                 state.error<EvalError>("file '%s' must be an attribute set", path).debugThrow();
 
             state.eval(e, v);
@@ -1157,6 +1176,12 @@ void EvalState::evalFile(const SourcePath & path, Value & v, bool mustBeTrivial)
         resolvedPath = resolveExprPath(path);
         importResolutionCache->emplace(path, *resolvedPath);
     }
+
+    recordEvalDependency(*resolvedPath, EvalDependencyKind::Import);
+
+    auto physicalPath = resolveIncrementalPhysicalPath(*resolvedPath);
+    if (physicalPath && !evaluatingFiles.empty())
+        reverseFileDependencies[*physicalPath].insert(evaluatingFiles.back());
 
     if (auto v2 = getConcurrent(*fileEvalCache, *resolvedPath)) {
         forceValue(**v2, noPos);
@@ -1181,6 +1206,13 @@ void EvalState::evalFile(const SourcePath & path, Value & v, bool mustBeTrivial)
         },
         [&](auto & i) { vExpr = i.second; });
 
+    if (physicalPath)
+        evaluatingFiles.push_back(*physicalPath);
+    Finally popEvaluatingFile{[&]() {
+        if (physicalPath)
+            evaluatingFiles.pop_back();
+    }};
+
     forceValue(*vExpr, noPos);
 
     v = *vExpr;
@@ -1195,9 +1227,432 @@ void EvalState::resetFileCache()
     rootFS->invalidateCache();
 }
 
+void EvalState::invalidateFileCacheUnder(const std::filesystem::path & root)
+{
+    auto isUnderRoot = [&](const SourcePath & path) {
+        auto physicalPath = resolveIncrementalPhysicalPath(path);
+        if (!physicalPath)
+            return false;
+        auto relative = physicalPath->lexically_normal().lexically_relative(root.lexically_normal());
+        return !relative.empty() && *relative.begin() != "..";
+    };
+
+    fileEvalCache->erase_if([&](const auto & item) { return isUnderRoot(item.first); });
+    importResolutionCache->erase_if([&](const auto & item) { return isUnderRoot(item.first); });
+    positionToDocComment->erase_if([&](const auto & item) { return isUnderRoot(item.first); });
+    inputCache->clear();
+    rootFS->invalidateCache();
+}
+
+void EvalState::invalidateFileCache(const std::set<std::filesystem::path> & paths)
+{
+    std::set<std::filesystem::path> invalid = paths;
+    std::vector<std::filesystem::path> pending(paths.begin(), paths.end());
+    while (!pending.empty()) {
+        auto path = std::move(pending.back());
+        pending.pop_back();
+        if (auto i = reverseFileDependencies.find(path); i != reverseFileDependencies.end()) {
+            for (auto & parent : i->second)
+                if (invalid.insert(parent).second)
+                    pending.push_back(parent);
+        }
+    }
+
+    printTalkative("incremental evaluator invalidating %d imported file(s)", invalid.size());
+
+    auto isInvalid = [&](const SourcePath & path) {
+        auto physicalPath = resolveIncrementalPhysicalPath(path);
+        return physicalPath && invalid.contains(*physicalPath);
+    };
+
+    fileEvalCache->erase_if([&](const auto & item) { return isInvalid(item.first); });
+    positionToDocComment->erase_if([&](const auto & item) { return isInvalid(item.first); });
+    inputCache->clear();
+    rootFS->invalidateCache();
+}
+
+EvalDependencies * EvalState::beginCollectingEvalDependencies(EvalDependencies & dependencies)
+{
+    auto previous = evalDependencies;
+    evalDependencies = &dependencies;
+    return previous;
+}
+
+void EvalState::endCollectingEvalDependencies(EvalDependencies * previous)
+{
+    evalDependencies = previous;
+}
+
+std::optional<std::filesystem::path> EvalState::resolveIncrementalPhysicalPath(const SourcePath & path) const
+{
+    auto current = std::filesystem::path(path.path.abs()).lexically_normal();
+    while (!current.empty()) {
+        if (auto origin = incrementalStorePathOrigins.find(current); origin != incrementalStorePathOrigins.end()) {
+            auto relative = std::filesystem::path(path.path.abs()).lexically_normal().lexically_relative(current);
+            return (origin->second / relative).lexically_normal();
+        }
+        auto parent = current.parent_path();
+        if (parent == current)
+            break;
+        current = std::move(parent);
+    }
+    return path.getPhysicalPath();
+}
+
+void EvalState::recordEvalDependency(const SourcePath & path, EvalDependencyKind kind)
+{
+    bool trackIncrementally = kind == EvalDependencyKind::Recursive || kind == EvalDependencyKind::Import;
+    if (!evalDependencies && !(incrementalDependencyCollector && trackIncrementally))
+        return;
+
+    if (auto physicalPath = resolveIncrementalPhysicalPath(path)) {
+        EvalDependency dependency{kind, *physicalPath};
+        if (evalDependencies)
+            evalDependencies->paths.insert(dependency);
+        if (incrementalDependencyCollector && trackIncrementally) {
+            auto [stored, _] = incrementalDependencyPool.insert(std::move(dependency));
+            if (!incrementalDependencyCollector->dependencies)
+                incrementalDependencyCollector->dependencies = std::make_unique<IncrementalDependencies>();
+            incrementalDependencyCollector->dependencies->insert(&*stored);
+        }
+    }
+}
+
+std::optional<EvalDependency> EvalState::evalDependencyForPosition(PosIdx pos)
+{
+    if (!pos)
+        return std::nullopt;
+
+    auto [cached, inserted] = incrementalPositionDependencies.try_emplace(pos);
+    if (inserted)
+        if (auto path = positions[pos].getSourcePath())
+            if (auto physicalPath = resolveIncrementalPhysicalPath(*path))
+                cached->second = EvalDependency{EvalDependencyKind::Import, *physicalPath};
+    return cached->second;
+}
+
+[[gnu::noinline]] void EvalState::setIncrementalDependencyCollector(IncrementalDependencyCollectors * collector)
+{
+    incrementalDependencyCollector = collector;
+}
+
+void EvalState::recordEvalDependency(PosIdx pos)
+{
+    if (!evalDependencies || !pos)
+        return;
+    if (!evalDependencies->transientPositions.insert(pos).second)
+        return;
+    if (auto dependency = evalDependencyForPosition(pos))
+        evalDependencies->paths.insert(std::move(*dependency));
+}
+
+void EvalState::enableIncrementalEvaluation(bool retainValues, size_t retainedValueLimit, size_t retainedMemoryLimit)
+{
+    incrementalEvaluationEnabled = true;
+    incrementalValueRetentionEnabled = retainValues;
+    incrementalRetentionOverflowed = false;
+    incrementalRetentionMemoryOverflowed = false;
+    incrementalRetainedValueLimit = retainedValueLimit;
+    incrementalRetainedMemoryLimit = retainedMemoryLimit;
+}
+
+size_t EvalState::evaluatorHeapSize()
+{
+#if NIX_USE_BOEHMGC
+    return GC_get_heap_size();
+#else
+    return 0;
+#endif
+}
+
+std::optional<std::string> EvalState::lookupIncrementalPathResult(
+    const SourcePath & path, PosIdx pos, std::string_view name, std::string_view method) const
+{
+    if (!incrementalEvaluationEnabled)
+        return std::nullopt;
+
+    auto result = incrementalPathResults.find(
+        IncrementalPathKey{
+            .accessor = &*path.accessor,
+            .path = path.path.abs(),
+            .pos = pos,
+            .name = std::string(name),
+            .method = std::string(method),
+        });
+    if (result == incrementalPathResults.end())
+        return std::nullopt;
+    return result->second.storePath;
+}
+
+void EvalState::rememberIncrementalPathResult(
+    const SourcePath & path,
+    PosIdx pos,
+    std::string_view name,
+    std::string_view method,
+    Value * filterFun,
+    const StorePathSet & references,
+    std::string storePath)
+{
+    if (!incrementalEvaluationEnabled)
+        return;
+
+    IncrementalPathKey key{
+        .accessor = &*path.accessor,
+        .path = path.path.abs(),
+        .pos = pos,
+        .name = std::string(name),
+        .method = std::string(method),
+    };
+    if (auto previous = incrementalPathResults.find(key);
+        previous != incrementalPathResults.end() && previous->second.storePath != storePath)
+        incrementalStorePathRewrites.insert_or_assign(previous->second.storePath, storePath);
+    if (auto physicalPath = resolveIncrementalPhysicalPath(path)) {
+        incrementalStorePathOrigins.insert_or_assign(
+            std::filesystem::path(storePath).lexically_normal(), physicalPath->lexically_normal());
+    }
+    incrementalPathResults.insert_or_assign(
+        std::move(key),
+        IncrementalPathResult{
+            .source = path,
+            .filterFun = filterFun,
+            .references = references,
+            .storePath = std::move(storePath),
+        });
+}
+
+bool EvalState::hasMutableEvalDependency(const IncrementalDependencies & dependencies) const
+{
+    for (auto dependency : dependencies.paths) {
+        auto path = dependency->path.string();
+        if ((dependency->kind == EvalDependencyKind::Recursive || dependency->kind == EvalDependencyKind::Import)
+            && path != store->storeDir && !path.starts_with(store->storeDir + "/"))
+            return true;
+    }
+    return false;
+}
+
+bool EvalState::evalDependencyAffected(
+    const EvalDependency & dependency, const std::set<std::filesystem::path> & changedPaths) const
+{
+    auto dependencyPath = dependency.path.lexically_normal();
+    for (auto & changed : changedPaths) {
+        auto changedPath = changed.lexically_normal();
+        if (dependency.kind != EvalDependencyKind::Recursive) {
+            if (changedPath == dependencyPath)
+                return true;
+            continue;
+        }
+
+        auto relative = changedPath.lexically_relative(dependencyPath);
+        if (relative.empty() || *relative.begin() != "..")
+            return true;
+    }
+    return false;
+}
+
+void EvalState::rememberIncrementalValue(Value & value, const Value & original, IncrementalDependencies dependencies)
+{
+    if (!incrementalValueRetentionEnabled || incrementalRetentionOverflowed)
+        return;
+    if (!hasMutableEvalDependency(dependencies))
+        return;
+
+    bool newValue = !incrementalValues.contains(&value);
+    bool valueLimitReached = newValue && incrementalValues.size() >= incrementalRetainedValueLimit;
+    bool memoryLimitReached =
+        newValue && incrementalValues.size() % 256 == 0 && evaluatorHeapSize() >= incrementalRetainedMemoryLimit;
+    if (valueLimitReached || memoryLimitReached) {
+        incrementalRetentionOverflowed = true;
+        incrementalRetentionMemoryOverflowed = memoryLimitReached;
+        incrementalValueRetentionEnabled = false;
+        discardIncrementalValues();
+        return;
+    }
+
+    auto snapshot = allocValue();
+    *snapshot = original;
+    IncrementalDependencies retainedDependencies;
+    for (auto dependency : dependencies.paths)
+        if (dependency->kind == EvalDependencyKind::Recursive || dependency->kind == EvalDependencyKind::Import)
+            retainedDependencies.insert(dependency);
+    recursiveIncrementalValues.erase(&value);
+    importIncrementalValues.erase(&value);
+    for (auto dependency : retainedDependencies.paths) {
+        if (dependency->kind == EvalDependencyKind::Recursive)
+            recursiveIncrementalValues.insert(&value);
+        else if (dependency->kind == EvalDependencyKind::Import)
+            importIncrementalValues.insert(&value);
+    }
+    incrementalValues.insert_or_assign(
+        &value,
+        IncrementalValue{
+            .original = allocRootValue(snapshot),
+            .dependencies = std::move(retainedDependencies),
+            .generation = incrementalGeneration,
+        });
+}
+
+bool EvalState::invalidateIncrementalValueIfNeeded(Value & value)
+{
+    auto remembered = incrementalValues.find(&value);
+    if (remembered == incrementalValues.end() || remembered->second.generation >= incrementalGeneration)
+        return false;
+    bool affected = std::ranges::any_of(remembered->second.dependencies.paths, [&](auto dependency) {
+        if (!pendingIncrementalImports && dependency->kind != EvalDependencyKind::Recursive)
+            return false;
+        return evalDependencyAffected(*dependency, pendingIncrementalChanges);
+    });
+    if (!affected) {
+        remembered->second.generation = incrementalGeneration;
+        return false;
+    }
+
+    value = **remembered->second.original;
+    recursiveIncrementalValues.erase(&value);
+    importIncrementalValues.erase(&value);
+    incrementalValues.erase(remembered);
+    return true;
+}
+
+size_t EvalState::invalidateIncrementalValues(
+    const std::set<std::filesystem::path> & changedPaths, bool importsMayHaveChanged, bool eager)
+{
+    incrementalGeneration++;
+    incrementalInvalidationPending = true;
+    pendingIncrementalChanges = changedPaths;
+    pendingIncrementalImports = importsMayHaveChanged;
+    incrementalStorePathRewrites.clear();
+    incrementalPathRefreshAffected = 0;
+    incrementalPathRefreshChanged = 0;
+
+    if (!nix::settings.readOnlyMode) {
+        std::map<std::string, std::string> refreshedPaths;
+        for (auto & [key, result] : incrementalPathResults) {
+            auto physicalRoot = resolveIncrementalPhysicalPath(result.source);
+            if (!physicalRoot)
+                continue;
+            bool affected = std::ranges::any_of(changedPaths, [&](auto & changed) {
+                auto relative = changed.lexically_normal().lexically_relative(physicalRoot->lexically_normal());
+                return relative.empty() || *relative.begin() != "..";
+            });
+            if (!affected)
+                continue;
+            incrementalPathRefreshAffected++;
+
+            if (auto refreshed = refreshedPaths.find(result.storePath); refreshed != refreshedPaths.end()) {
+                result.storePath = refreshed->second;
+                continue;
+            }
+
+            auto oldStorePath = result.storePath;
+            std::optional<StorePath> newStorePath;
+            try {
+                auto base = store->parseStorePath(oldStorePath);
+                auto baseAccessor = store->getFSAccessor(base);
+                std::map<CanonPath, std::optional<SourcePath>> replacements;
+                bool usable = true;
+                for (auto & changed : changedPaths) {
+                    auto relative = changed.lexically_normal().lexically_relative(physicalRoot->lexically_normal());
+                    if (relative.empty() || *relative.begin() == "..")
+                        continue;
+                    auto relativePath = CanonPath(relative.generic_string());
+                    auto oldStatus = baseAccessor->maybeLstat(relativePath);
+                    auto changedSource = result.source / relativePath;
+                    auto newStatus = changedSource.maybeLstat();
+                    if (!oldStatus || oldStatus->type == SourceAccessor::tDirectory
+                        || (newStatus && newStatus->type == SourceAccessor::tDirectory)) {
+                        usable = false;
+                        break;
+                    }
+                    bool include =
+                        newStatus && (!result.filterFun || callPathFilter(result.filterFun, changedSource, key.pos));
+                    replacements.emplace(
+                        std::move(relativePath), include ? std::make_optional(std::move(changedSource)) : std::nullopt);
+                }
+                if (usable && !replacements.empty())
+                    newStorePath = store->addToStoreFromBase(
+                        key.name,
+                        base,
+                        replacements,
+                        ContentAddressMethod::parse(key.method),
+                        HashAlgorithm::SHA256,
+                        result.references,
+                        repair);
+            } catch (Error &) {
+            }
+
+            if (!newStorePath) {
+                std::unique_ptr<PathFilter> filter;
+                if (result.filterFun)
+                    filter = std::make_unique<PathFilter>([&](const std::string & path) {
+                        auto sourcePath = SourcePath(result.source.accessor, CanonPath(path));
+                        return callPathFilter(result.filterFun, sourcePath, key.pos);
+                    });
+                newStorePath = store->addToStore(
+                    key.name,
+                    result.source.resolveSymlinks(),
+                    ContentAddressMethod::parse(key.method),
+                    HashAlgorithm::SHA256,
+                    result.references,
+                    filter ? *filter : defaultPathFilter,
+                    repair);
+            }
+
+            auto newStorePathString = store->printStorePath(*newStorePath);
+            refreshedPaths.emplace(oldStorePath, newStorePathString);
+            if (oldStorePath != newStorePathString) {
+                incrementalStorePathRewrites.insert_or_assign(oldStorePath, newStorePathString);
+                incrementalPathRefreshChanged++;
+            }
+            result.storePath = newStorePathString;
+            incrementalStorePathOrigins.insert_or_assign(
+                std::filesystem::path(newStorePathString).lexically_normal(), physicalRoot->lexically_normal());
+        }
+    }
+
+    size_t restored = 0;
+    if (eager) {
+        auto candidates = recursiveIncrementalValues;
+        if (importsMayHaveChanged)
+            candidates.insert(importIncrementalValues.begin(), importIncrementalValues.end());
+        for (auto value : candidates)
+            restored += invalidateIncrementalValueIfNeeded(*value);
+    } else {
+        /* Values are normally restored lazily as they are forced. This avoids
+         * walking large evaluator graphs when most cached job nodes remain
+         * valid. Structural source changes use eager restoration so a full GC
+         * can reclaim the previous generation before recomputation begins. */
+        restored =
+            !recursiveIncrementalValues.empty() || (importsMayHaveChanged && !importIncrementalValues.empty()) ? 1 : 0;
+    }
+
+    std::erase_if(pathFilterCache, [&](auto & item) {
+        return std::ranges::any_of(item.second.dependencies.paths, [&](auto & dependency) {
+            return evalDependencyAffected(dependency, changedPaths);
+        });
+    });
+    std::erase_if(emptyAttrsCallCache, [&](auto & item) {
+        return std::ranges::any_of(item.second.dependencies.paths, [&](auto & dependency) {
+            return evalDependencyAffected(dependency, changedPaths);
+        });
+    });
+    return restored;
+}
+
 void EvalState::eval(Expr * e, Value & v)
 {
     e->eval(*this, baseEnv, v);
+}
+
+bool EvalState::bytecodeInstrumentationActive() const
+{
+    return debugRepl || countCalls || settings.traceFunctionCalls
+           || settings.evalProfilerMode != EvalProfilerMode::disabled;
+}
+
+bool EvalState::evalBoolCompiled(Env & env, Expr * expr, PosIdx pos, std::string_view errorContext)
+{
+    return evalBool(env, expr, pos, errorContext);
 }
 
 inline bool EvalState::evalBool(Env & env, Expr * e, const PosIdx pos, std::string_view errorCtx)
@@ -1580,6 +2035,40 @@ void EvalState::callFunction(Value & fun, std::span<Value *> args, Value & vRes,
 
             ExprLambda & lambda(*vCur.lambda().fun);
 
+            bool cacheEmptyAttrsCall = false;
+            std::pair<const ExprLambda *, const Env *> emptyAttrsCallKey{&lambda, vCur.lambda().env};
+            if (lambda.getFormals()) {
+                forceAttrs(*args[0], lambda.pos, "while evaluating the value passed for the lambda argument");
+            }
+            if (lambda.getFormals() && args[0]->attrs()->empty()) {
+                if (auto sourcePath = positions[lambda.pos].getSourcePath())
+                    cacheEmptyAttrsCall = incrementalEvaluationEnabled && store->isInStore(sourcePath->path.abs());
+            }
+
+            if (cacheEmptyAttrsCall) {
+                if (auto cached = emptyAttrsCallCache.find(emptyAttrsCallKey); cached != emptyAttrsCallCache.end()) {
+                    if (evalDependencies)
+                        evalDependencies->merge(cached->second.dependencies);
+                    auto mergeIncremental = [&](IncrementalDependencyCollectors * target) {
+                        if (!target)
+                            return;
+                        if (!target->dependencies)
+                            target->dependencies = std::make_unique<IncrementalDependencies>();
+                        for (auto & dependency : cached->second.dependencies.paths) {
+                            if (dependency.kind != EvalDependencyKind::Recursive
+                                && dependency.kind != EvalDependencyKind::Import)
+                                continue;
+                            auto [stored, _] = incrementalDependencyPool.insert(dependency);
+                            target->dependencies->insert(&*stored);
+                        }
+                    };
+                    mergeIncremental(incrementalDependencyCollector);
+                    vCur = **cached->second.value;
+                    args = args.subspan(1);
+                    continue;
+                }
+            }
+
             auto size = (!lambda.arg ? 0 : 1) + (lambda.getFormals() ? lambda.getFormals()->formals.size() : 0);
             Env & env2(mem.allocEnv(size));
             env2.up = vCur.lambda().env;
@@ -1654,6 +2143,20 @@ void EvalState::callFunction(Value & fun, std::span<Value *> args, Value & vRes,
                 incrFunctionCall(&lambda);
 
             /* Evaluate the body. */
+            EvalDependencies emptyAttrsCallDependencies;
+            EvalDependencies * previousDependencies = nullptr;
+            bool dependencyCollectorActive = false;
+            if (cacheEmptyAttrsCall) {
+                previousDependencies = beginCollectingEvalDependencies(emptyAttrsCallDependencies);
+                dependencyCollectorActive = true;
+            }
+            Finally restoreDependencyCollector{[&]() {
+                if (dependencyCollectorActive) {
+                    endCollectingEvalDependencies(previousDependencies);
+                    if (previousDependencies)
+                        previousDependencies->merge(emptyAttrsCallDependencies);
+                }
+            }};
             try {
                 auto dts = debugRepl
                                ? makeDebugTraceStacker(
@@ -1677,6 +2180,22 @@ void EvalState::callFunction(Value & fun, std::span<Value *> args, Value & vRes,
                         addErrorTrace(e, pos, "from call site");
                 }
                 throw;
+            }
+
+            if (cacheEmptyAttrsCall) {
+                endCollectingEvalDependencies(previousDependencies);
+                dependencyCollectorActive = false;
+                if (previousDependencies)
+                    previousDependencies->merge(emptyAttrsCallDependencies);
+                emptyAttrsCallDependencies.transientPositions.clear();
+                auto cached = allocValue();
+                *cached = vCur;
+                emptyAttrsCallCache.emplace(
+                    emptyAttrsCallKey,
+                    EmptyAttrsCallCacheEntry{
+                        .value = allocRootValue(cached),
+                        .dependencies = std::move(emptyAttrsCallDependencies),
+                    });
             }
 
             args = args.subspan(1);
@@ -2602,18 +3121,35 @@ BackedStringView EvalState::coerceToString(
 
 StorePath EvalState::copyPathToStore(NixStringContext & context, const SourcePath & path)
 {
+    recordEvalDependency(path, EvalDependencyKind::Recursive);
+
     if (nix::isDerivation(path.path.abs()))
         error<EvalError>("file names are not allowed to end in '%1%'", drvExtension).debugThrow();
+
+    auto name = path.baseName();
+    ContentAddressMethod method = ContentAddressMethod::Raw::NixArchive;
+    if (auto remembered = lookupIncrementalPathResult(path, noPos, name, method.render())) {
+        try {
+            auto storePath = store->parseStorePath(*remembered);
+            if (store->isValidPath(storePath)) {
+                allowPath(storePath);
+                context.insert(NixStringContextElem::Opaque{.path = storePath});
+                return storePath;
+            }
+        } catch (Error &) {
+        }
+    }
 
     auto dstPath = fetchToStore(
         fetchSettings,
         *store,
         path.resolveSymlinks(SymlinkResolution::Ancestors),
         settings.isReadOnly() ? FetchMode::DryRun : FetchMode::Copy,
-        path.baseName(),
-        ContentAddressMethod::Raw::NixArchive,
+        name,
+        method,
         nullptr,
         repair);
+    rememberIncrementalPathResult(path, noPos, name, method.render(), nullptr, {}, store->printStorePath(dstPath));
     allowPath(dstPath);
 
     context.insert(NixStringContextElem::Opaque{.path = dstPath});
@@ -3028,10 +3564,13 @@ bool EvalState::eqValues(Value & v1, Value & v2, const PosIdx pos, std::string_v
     }
 }
 
-bool EvalState::fullGC()
+bool EvalState::fullGC(bool unmap)
 {
 #if NIX_USE_BOEHMGC
-    GC_gcollect();
+    if (unmap)
+        GC_gcollect_and_unmap();
+    else
+        GC_gcollect();
     // Check that it ran. We might replace this with a version that uses more
     // of the boehm API to get this reliably, at a maintenance cost.
     // We use a 1K margin because technically this has a race condition, but we
@@ -3405,6 +3944,9 @@ Expr * EvalState::parse(
         text, length, origin, basePath, mem.exprs, symbols, settings, positions, *tmpDocComments, rootFS);
 
     result->bindVars(*this, staticEnv);
+
+    if (settings.evalCompilerMode != EvalCompilerMode::off && !bytecodeInstrumentationActive())
+        result = compileToBytecode(*this, result, std::string_view{text, length});
 
     if (auto sourcePath = std::get_if<SourcePath>(&origin))
         /* A single file might appear multiple times in PosTable if it's

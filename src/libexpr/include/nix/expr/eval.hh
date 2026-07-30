@@ -22,11 +22,16 @@
 #include "nix/expr/config.hh"
 
 #include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <boost/unordered/concurrent_flat_map_fwd.hpp>
+#include <boost/container/small_vector.hpp>
 
 #include <map>
+#include <algorithm>
 #include <optional>
 #include <functional>
+#include <filesystem>
+#include <set>
 #include <span>
 
 namespace nix {
@@ -47,11 +52,76 @@ struct Input;
 } // namespace fetchers
 struct EvalSettings;
 class EvalState;
+class BytecodeProgram;
+class BytecodeJit;
 class StorePath;
 struct SingleDerivedPath;
 enum RepairFlag : bool;
 struct MemorySourceAccessor;
 struct MountedSourceAccessor;
+
+struct BytecodeStatistics
+{
+    uint64_t programs = 0;
+    uint64_t instructions = 0;
+    uint64_t fallbackInstructions = 0;
+    uint64_t evaluations = 0;
+    uint64_t nativeEvaluations = 0;
+    uint64_t jitAttempts = 0;
+    uint64_t jitCompilations = 0;
+    uint64_t cacheHits = 0;
+    uint64_t cacheMisses = 0;
+};
+
+enum class EvalDependencyKind {
+    File,
+    Directory,
+    Recursive,
+    Import,
+};
+
+struct EvalDependency
+{
+    EvalDependencyKind kind;
+    std::filesystem::path path;
+
+    auto operator<=>(const EvalDependency &) const = default;
+};
+
+struct EvalDependencyHash
+{
+    size_t operator()(const EvalDependency & dependency) const noexcept
+    {
+        auto seed = std::hash<std::filesystem::path>{}(dependency.path);
+        auto kind = static_cast<size_t>(dependency.kind);
+        return seed ^ (kind + 0x9e3779b9 + (seed << 6) + (seed >> 2));
+    }
+};
+
+struct EvalDependencies
+{
+    boost::unordered_flat_set<EvalDependency, EvalDependencyHash> paths;
+    boost::unordered_flat_set<PosIdx, std::hash<PosIdx>> transientPositions;
+    bool complete = true;
+
+    void merge(const EvalDependencies & other)
+    {
+        paths.insert(other.paths.begin(), other.paths.end());
+        complete = complete && other.complete;
+    }
+};
+
+struct IncrementalDependencies
+{
+    boost::container::small_vector<const EvalDependency *, 4> paths;
+
+    void insert(const EvalDependency * dependency)
+    {
+        auto position = std::ranges::lower_bound(paths, dependency);
+        if (position == paths.end() || *position != dependency)
+            paths.insert(position, dependency);
+    }
+};
 
 namespace eval_cache {
 class EvalCache;
@@ -369,6 +439,12 @@ public:
 
     EvalMemory mem;
 
+    /** Programs backing Expr bytecode wrappers allocated in mem.exprs. */
+    std::vector<std::unique_ptr<BytecodeProgram>> bytecodePrograms;
+    std::unique_ptr<BytecodeJit> bytecodeJit;
+    BytecodeStatistics bytecodeStatistics;
+    bool bytecodeStatisticsEnabled = false;
+
     /**
      * If set, force copying files to the Nix store even if they
      * already exist there.
@@ -458,7 +534,195 @@ public:
      */
     std::map<const Hash, ref<eval_cache::EvalCache>> evalCaches;
 
+    /**
+     * Install a dependency collector and return the previously active one.
+     * This is used by incremental evaluators to associate filesystem reads
+     * with the lazy value that caused them.
+     */
+    EvalDependencies * beginCollectingEvalDependencies(EvalDependencies & dependencies);
+
+    void endCollectingEvalDependencies(EvalDependencies * previous);
+
+    std::optional<std::filesystem::path> resolveIncrementalPhysicalPath(const SourcePath & path) const;
+
+    void recordEvalDependency(const SourcePath & path, EvalDependencyKind kind = EvalDependencyKind::File);
+
+    void recordEvalDependency(PosIdx pos);
+
+    /**
+     * Retain dependency-bearing lazy values and pure path-filter calls so
+     * they can be invalidated between evaluations in a long-lived process.
+     */
+    void enableIncrementalEvaluation(
+        bool retainValues = true,
+        size_t retainedValueLimit = std::numeric_limits<size_t>::max(),
+        size_t retainedMemoryLimit = std::numeric_limits<size_t>::max());
+
+    size_t invalidateIncrementalValues(
+        const std::set<std::filesystem::path> & changedPaths, bool importsMayHaveChanged = true, bool eager = false);
+
+    std::optional<std::string> lookupIncrementalPathResult(
+        const SourcePath & path, PosIdx pos, std::string_view name, std::string_view method) const;
+
+    void rememberIncrementalPathResult(
+        const SourcePath & path,
+        PosIdx pos,
+        std::string_view name,
+        std::string_view method,
+        Value * filterFun,
+        const StorePathSet & references,
+        std::string storePath);
+
+    void clearIncrementalPathResults()
+    {
+        incrementalPathResults.clear();
+    }
+
+    void clearIncrementalEvaluationCaches()
+    {
+        discardIncrementalValues();
+        pathFilterCache.clear();
+        incrementalPathResults.clear();
+        incrementalStorePathOrigins.clear();
+        emptyAttrsCallCache.clear();
+    }
+
+    void discardIncrementalValues()
+    {
+        incrementalValues.clear();
+        recursiveIncrementalValues.clear();
+        importIncrementalValues.clear();
+    }
+
+    const std::set<std::filesystem::path> & getPendingIncrementalChanges() const
+    {
+        return pendingIncrementalChanges;
+    }
+
+    const std::map<std::string, std::string> & getIncrementalStorePathRewrites() const
+    {
+        return incrementalStorePathRewrites;
+    }
+
+    size_t getIncrementalPathResultCount() const
+    {
+        return incrementalPathResults.size();
+    }
+
+    size_t getIncrementalValueCount() const
+    {
+        return incrementalValues.size();
+    }
+
+    bool incrementalValueRetentionOverflowed() const
+    {
+        return incrementalRetentionOverflowed;
+    }
+
+    bool incrementalRetentionMemoryExceeded() const
+    {
+        return incrementalRetentionMemoryOverflowed;
+    }
+
+    static size_t evaluatorHeapSize();
+
+    std::pair<size_t, size_t> getIncrementalPathRefreshCounts() const
+    {
+        return {incrementalPathRefreshAffected, incrementalPathRefreshChanged};
+    }
+
 private:
+    struct IncrementalDependencyCollectors
+    {
+        std::unique_ptr<IncrementalDependencies> dependencies;
+    };
+
+    EvalDependencies * evalDependencies = nullptr;
+    IncrementalDependencyCollectors * incrementalDependencyCollector = nullptr;
+    std::set<EvalDependency> incrementalDependencyPool;
+    boost::unordered_flat_map<PosIdx, std::optional<EvalDependency>, std::hash<PosIdx>> incrementalPositionDependencies;
+
+    bool incrementalEvaluationEnabled = false;
+    bool incrementalValueRetentionEnabled = false;
+    bool incrementalRetentionOverflowed = false;
+    bool incrementalRetentionMemoryOverflowed = false;
+    bool incrementalInvalidationPending = false;
+    size_t incrementalRetainedValueLimit = std::numeric_limits<size_t>::max();
+    size_t incrementalRetainedMemoryLimit = std::numeric_limits<size_t>::max();
+
+    struct IncrementalValue
+    {
+        RootValue original;
+        IncrementalDependencies dependencies;
+        uint64_t generation;
+    };
+
+    struct CachedPathFilterResult
+    {
+        bool result;
+        EvalDependencies dependencies;
+    };
+
+    struct IncrementalPathKey
+    {
+        const SourceAccessor * accessor;
+        std::string path;
+        PosIdx pos;
+        std::string name;
+        std::string method;
+
+        auto operator<=>(const IncrementalPathKey &) const = default;
+    };
+
+    struct IncrementalPathResult
+    {
+        SourcePath source;
+        Value * filterFun;
+        StorePathSet references;
+        std::string storePath;
+    };
+
+    boost::unordered_flat_map<Value *, IncrementalValue> incrementalValues;
+    boost::unordered_flat_set<Value *> recursiveIncrementalValues;
+    boost::unordered_flat_set<Value *> importIncrementalValues;
+    uint64_t incrementalGeneration = 0;
+    std::set<std::filesystem::path> pendingIncrementalChanges;
+    bool pendingIncrementalImports = false;
+    std::map<std::string, std::string> incrementalStorePathRewrites;
+    std::map<std::filesystem::path, std::filesystem::path> incrementalStorePathOrigins;
+    size_t incrementalPathRefreshAffected = 0;
+    size_t incrementalPathRefreshChanged = 0;
+    std::map<std::pair<const Value *, std::string>, CachedPathFilterResult> pathFilterCache;
+    std::map<IncrementalPathKey, IncrementalPathResult> incrementalPathResults;
+
+    bool hasMutableEvalDependency(const IncrementalDependencies & dependencies) const;
+
+    bool evalDependencyAffected(
+        const EvalDependency & dependency, const std::set<std::filesystem::path> & changedPaths) const;
+
+    std::optional<EvalDependency> evalDependencyForPosition(PosIdx pos);
+
+    [[gnu::noinline]] void setIncrementalDependencyCollector(IncrementalDependencyCollectors * collector);
+
+    void rememberIncrementalValue(Value & value, const Value & original, IncrementalDependencies dependencies);
+
+    bool invalidateIncrementalValueIfNeeded(Value & value);
+
+    /**
+     * Results of applying immutable, store-backed lambdas to an empty
+     * attribute set. This primarily retains the expensive `import nixpkgs {}`
+     * fixed point across incremental jobset evaluations in one process.
+     */
+    struct EmptyAttrsCallCacheEntry
+    {
+        RootValue value;
+        EvalDependencies dependencies;
+    };
+
+    std::map<std::pair<const ExprLambda *, const Env *>, EmptyAttrsCallCacheEntry> emptyAttrsCallCache;
+
+    std::vector<std::filesystem::path> evaluatingFiles;
+    std::map<std::filesystem::path, std::set<std::filesystem::path>> reverseFileDependencies;
 
     /**
      * A cache that maps paths to "resolved" paths for importing Nix
@@ -620,6 +884,14 @@ public:
     void resetFileCache();
 
     /**
+     * Invalidate imported files rooted below a physical filesystem path while
+     * retaining immutable imports (notably nixpkgs in the Nix store).
+     */
+    void invalidateFileCacheUnder(const std::filesystem::path & root);
+
+    void invalidateFileCache(const std::set<std::filesystem::path> & paths);
+
+    /**
      * Look up a file in the search path.
      */
     SourcePath findFile(const std::string_view path);
@@ -641,6 +913,9 @@ public:
      * @param [out] v The resulting is stored here.
      */
     void eval(Expr * e, Value & v);
+
+    bool bytecodeInstrumentationActive() const;
+    bool evalBoolCompiled(Env & env, Expr * expr, PosIdx pos, std::string_view errorContext);
 
     /**
      * Evaluation the expression, then verify that it has the expected
@@ -905,6 +1180,7 @@ private:
     friend struct ExprVar;
     friend struct ExprAttrs;
     friend struct ExprLet;
+    friend class BytecodeProgram;
 
     Expr * parse(
         char * text,
@@ -1047,7 +1323,7 @@ public:
      * @return true if Nix was built with GC and a GC was performed, false if not.
      *              The return value is currently not thread safe - just the return value.
      */
-    bool fullGC();
+    static bool fullGC(bool unmap = false);
 
     /**
      * Realise the given context

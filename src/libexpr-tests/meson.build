@@ -120,4 +120,22 @@ if get_option('benchmarks')
     'nix-expr-benchmarks',
     benchmark_exe,
   )
+
+  eval_compiler_benchmark_exe = executable(
+    'nix-eval-compiler-benchmarks',
+    files('bench-main.cc', 'eval-compiler-bench.cc'),
+    config_priv_h,
+    dependencies : deps_private_subproject + deps_private + deps_other + [
+      gbenchmark,
+    ],
+    include_directories : include_dirs,
+    link_args : linker_export_flags,
+    install : true,
+    cpp_pch : do_pch ? [ 'pch/precompiled-headers.hh' ] : [],
+  )
+
+  benchmark(
+    'nix-eval-compiler-benchmarks',
+    eval_compiler_benchmark_exe,
+  )
 endif

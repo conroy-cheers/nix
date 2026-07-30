@@ -3,3 +3,10 @@ option(
   type : 'feature',
   description : 'enable garbage collection in the Nix expression evaluator (requires Boehm GC)',
 )
+
+option(
+  'llvm-jit',
+  type : 'feature',
+  value : 'disabled',
+  description : 'enable the experimental LLVM ORC evaluator JIT',
+)

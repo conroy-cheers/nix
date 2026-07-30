@@ -118,6 +118,9 @@ struct EvalCommand : virtual StoreCommand, MixEvalArgs
 
     ref<EvalState> getEvalState();
 
+    /** Release the evaluator and every cache rooted in it. */
+    void resetEvalState();
+
 private:
     std::shared_ptr<Store> evalStore;
 

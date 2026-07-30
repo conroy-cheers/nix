@@ -135,6 +135,17 @@ struct Expr
     virtual void setName(Symbol name);
     virtual void setDocComment(DocComment docComment) {};
 
+    /** Syntax properties needed after an expression has been wrapped by another execution engine. */
+    virtual bool isTrivialExpr() const
+    {
+        return false;
+    }
+
+    virtual bool isDirectAttrSet() const
+    {
+        return false;
+    }
+
     virtual PosIdx getPos() const
     {
         return noPos;
@@ -436,6 +447,16 @@ struct ExprAttrs : Expr
 
     COMMON_METHODS
 
+    bool isTrivialExpr() const override
+    {
+        return dynamicAttrs->empty();
+    }
+
+    bool isDirectAttrSet() const override
+    {
+        return true;
+    }
+
     std::shared_ptr<const StaticEnv> bindInheritSources(EvalState & es, const std::shared_ptr<const StaticEnv> & env);
     Env * buildInheritFromEnv(EvalState & state, Env & up);
     void showBindings(const SymbolTable & symbols, std::ostream & str) const;
@@ -454,6 +475,11 @@ struct ExprList : Expr
 
     COMMON_METHODS
     Value * maybeThunk(EvalState & state, Env & env) override;
+
+    bool isTrivialExpr() const override
+    {
+        return true;
+    }
 
     PosIdx getPos() const override
     {
@@ -588,6 +614,12 @@ public:
     }
 
     virtual void setDocComment(DocComment docComment) override;
+
+    bool isTrivialExpr() const override
+    {
+        return true;
+    }
+
     COMMON_METHODS
 };
 

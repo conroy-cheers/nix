@@ -16,6 +16,7 @@
 #include "nix/store/path-with-outputs.hh"
 #include "nix/util/finally.hh"
 #include "nix/util/archive.hh"
+#include "nix/util/memory-source-accessor.hh"
 #include "nix/store/derivations.hh"
 #include "nix/util/args.hh"
 #include "nix/util/logging.hh"
@@ -324,6 +325,7 @@ static void performOp(
             WorkerProto::Op::AddMultipleToStore,
             WorkerProto::Op::AddToStoreNar,
             WorkerProto::Op::AddToStoreScanning,
+            WorkerProto::Op::AddToStoreFromBase,
             // SubmitOutput is designed specifically for this use case
             WorkerProto::Op::SubmitOutput,
             // Used by nix cli, should never change actual outputs
@@ -546,6 +548,49 @@ static void performOp(
             }
         }
         logger->stopWork();
+        break;
+    }
+
+    case WorkerProto::Op::AddToStoreFromBase: {
+        if (!conn.protoVersion.features.contains(WorkerProto::featureAddToStoreFromBase))
+            throw Error("client requested unsupported AddToStoreFromBase operation");
+
+        auto name = readString(conn.from);
+        auto base = WorkerProto::Serialise<StorePath>::read(*store, rconn);
+        auto [method, hashAlgo] = ContentAddressMethod::parseWithAlgo(readString(conn.from));
+        auto references = WorkerProto::Serialise<StorePathSet>::read(*store, rconn);
+        bool repair;
+        conn.from >> repair;
+
+        std::map<CanonPath, std::optional<SourcePath>> replacements;
+        {
+            FramedSource payload(conn.from);
+            auto count = readInt(payload);
+            for (size_t n = 0; n < count; ++n) {
+                auto path = CanonPath(readString(payload));
+                bool present;
+                payload >> present;
+                if (!present) {
+                    replacements.emplace(std::move(path), std::nullopt);
+                    continue;
+                }
+
+                auto accessor = make_ref<MemorySourceAccessor>();
+                MemorySink sink{*accessor};
+                parseDump(sink, payload);
+                replacements.emplace(std::move(path), SourcePath(accessor));
+            }
+            NullSink sink;
+            payload.drainInto(sink);
+        }
+
+        logger->startWork();
+        auto result =
+            store->addToStoreFromBase(name, base, replacements, method, hashAlgo, references, RepairFlag{repair});
+        logger->stopWork();
+        conn.to << static_cast<bool>(result);
+        if (result)
+            WorkerProto::write(*store, wconn, *result);
         break;
     }
 
@@ -1136,8 +1181,10 @@ void processConnection(
         localVersion = WorkerProto::latest;
         localVersion.features.insert(std::string{WorkerProto::featureDisableSetOptions});
         localVersion.features.insert(std::string{WorkerProto::featureAddToStoreScanning});
+        localVersion.features.insert(std::string{WorkerProto::featureAddToStoreFromBase});
     } else {
         localVersion = WorkerProto::latest;
+        localVersion.features.insert(std::string{WorkerProto::featureAddToStoreFromBase});
     }
 
     WorkerProto::BasicServerConnection conn;

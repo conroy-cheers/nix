@@ -95,10 +95,32 @@ Env & EvalMemory::allocEnv(size_t size)
 [[gnu::always_inline]]
 void EvalState::forceValue(Value & v, const PosIdx pos)
 {
+    if (incrementalValueRetentionEnabled && incrementalInvalidationPending)
+        invalidateIncrementalValueIfNeeded(v);
+
+    bool trackIncrementally = incrementalValueRetentionEnabled && (v.isThunk() || v.isApp());
+    Value original;
+    IncrementalDependencyCollectors collectors;
+    IncrementalDependencyCollectors * previousCollector = nullptr;
+    bool incrementalCollectorActive = false;
+    if (trackIncrementally) {
+        original = v;
+        previousCollector = incrementalDependencyCollector;
+        setIncrementalDependencyCollector(&collectors);
+        incrementalCollectorActive = true;
+    }
+    Finally restoreDependencyCollector{[&]() {
+        if (incrementalCollectorActive) {
+            setIncrementalDependencyCollector(previousCollector);
+        }
+    }};
+
     if (v.isThunk()) {
         Env * env = v.thunk().env;
         assert(env || v.isBlackhole());
         Expr * expr = v.thunk().expr;
+        if (incrementalEvaluationEnabled)
+            recordEvalDependency(expr->getPos());
         try {
             v.mkBlackhole();
             if (env) [[likely]]
@@ -119,6 +141,13 @@ void EvalState::forceValue(Value & v, const PosIdx pos)
         }
     } else if (v.isFailed()) {
         handleEvalFailed(v, pos);
+    }
+
+    if (trackIncrementally) {
+        setIncrementalDependencyCollector(previousCollector);
+        incrementalCollectorActive = false;
+        if (collectors.dependencies)
+            rememberIncrementalValue(v, original, std::move(*collectors.dependencies));
     }
 }
 

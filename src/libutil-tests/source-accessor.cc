@@ -1,5 +1,6 @@
 #include "nix/util/fs-sink.hh"
 #include "nix/util/file-system.hh"
+#include "nix/util/memory-source-accessor.hh"
 #include "nix/util/processes.hh"
 #include "nix/util/tests/gmock-matchers.hh"
 
@@ -105,6 +106,31 @@ TEST_F(FSSourceAccessorTest, invalidateCacheDropsStaleDirFds)
     EXPECT_THAT(accessor, testing::HasContents(CanonPath("a/b/g"), "new"));
     EXPECT_THAT(accessor, testing::HasDirectory(CanonPath("a/b"), (std::set<std::string>{"g", "l"})));
     EXPECT_THAT(accessor, testing::HasSymlink(CanonPath("a/b/l"), "g"));
+}
+
+TEST(SourceAccessorTest, rewritingAccessorOverlaysAndRemovesFiles)
+{
+    auto base = make_ref<MemorySourceAccessor>();
+    base->addFile(CanonPath("keep"), "unchanged");
+    base->addFile(CanonPath("replace"), "old");
+    base->addFile(CanonPath("remove"), "obsolete");
+
+    auto replacement = make_ref<MemorySourceAccessor>();
+    replacement->root = MemorySourceAccessor::File{MemorySourceAccessor::File::Regular{
+        .contents = "new",
+    }};
+
+    auto rewritten = makeRewritingSourceAccessor(
+        base,
+        {
+            {CanonPath("remove"), std::nullopt},
+            {CanonPath("replace"), SourcePath(replacement)},
+        });
+
+    EXPECT_THAT(rewritten, testing::HasContents(CanonPath("keep"), "unchanged"));
+    EXPECT_THAT(rewritten, testing::HasContents(CanonPath("replace"), "new"));
+    EXPECT_FALSE(rewritten->pathExists(CanonPath("remove")));
+    EXPECT_THAT(rewritten, testing::HasDirectory(CanonPath::root, (std::set<std::string>{"keep", "replace"})));
 }
 
 /* ----------------------------------------------------------------------------

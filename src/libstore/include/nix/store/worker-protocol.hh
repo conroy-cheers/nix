@@ -147,6 +147,12 @@ struct WorkerProto
     static constexpr std::string_view featureAddToStoreScanning = "add-to-store-scanning";
 
     /**
+     * Feature for adding a content-addressed path as a delta from an existing
+     * immutable store object.
+     */
+    static constexpr std::string_view featureAddToStoreFromBase = "add-to-store-from-base";
+
+    /**
      * Feature for enabling the `SubmitOutput` operation
      */
     static constexpr std::string_view featureSubmitOutput = "submit-output";
@@ -277,6 +283,7 @@ enum struct WorkerProto::Op : uint64_t {
     // QueryPathInfos = 50, // reserved for https://github.com/DeterminateSystems/nix-src/pull/539
     SubmitOutput = 1000, // Only used within derivations with feature
     AddToStoreScanning = 1001,
+    AddToStoreFromBase = 1002,
 };
 
 struct WorkerProto::ClientHandshakeInfo

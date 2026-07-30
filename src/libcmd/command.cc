@@ -178,6 +178,11 @@ ref<EvalState> EvalCommand::getEvalState()
     return ref<EvalState>(evalState);
 }
 
+void EvalCommand::resetEvalState()
+{
+    evalState.reset();
+}
+
 MixOperateOnOptions::MixOperateOnOptions()
 {
     addFlag({

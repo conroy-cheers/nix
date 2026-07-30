@@ -6,6 +6,7 @@
 #include "nix/util/util.hh"
 #include "nix/store/path-with-outputs.hh"
 #include "nix/store/gc-store.hh"
+#include "nix/store/nar-info-disk-cache.hh"
 #include "nix/store/remote-fs-accessor.hh"
 #include "nix/store/build-result.hh"
 #include "nix/store/remote-store.hh"
@@ -97,6 +98,7 @@ void RemoteStore::initConnection(Connection & conn)
             auto localVersion = WorkerProto::latest;
             localVersion.features.insert(std::string{WorkerProto::featureDisableSetOptions});
             localVersion.features.insert(std::string{WorkerProto::featureAddToStoreScanning});
+            localVersion.features.insert(std::string{WorkerProto::featureAddToStoreFromBase});
             localVersion.features.insert(std::string{WorkerProto::featureSubmitOutput});
 
             conn.protoVersion = WorkerProto::BasicClientConnection::handshake(conn.to, tee, localVersion);
@@ -429,7 +431,46 @@ StorePath RemoteStore::addToStoreFromDump(
 {
     if (hashMethod.getFileSerialisationMethod() != dumpMethod)
         unsupported("RemoteStore::addToStoreFromDump doesn't support this `dumpMethod` `hashMethod` combination");
-    auto storePath = addCAToStore(dump, name, hashMethod, hashAlgo, references, repair)->path;
+    auto info = addCAToStore(dump, name, hashMethod, hashAlgo, references, repair);
+    auto sharedInfo = std::shared_ptr<const ValidPathInfo>(info);
+    pathInfoCache->lock()->upsert(info->path, PathInfoCacheValue{.value = sharedInfo});
+    if (diskCache)
+        diskCache->upsertNarInfo(
+            config.getReference().render(/*FIXME withParams=*/false), std::string(info->path.hashPart()), sharedInfo);
+    return info->path;
+}
+
+std::optional<StorePath> RemoteStore::addToStoreFromBase(
+    std::string_view name,
+    const StorePath & base,
+    const std::map<CanonPath, std::optional<SourcePath>> & replacements,
+    ContentAddressMethod method,
+    HashAlgorithm hashAlgo,
+    const StorePathSet & references,
+    RepairFlag repair)
+{
+    auto conn(getConnection());
+    if (!conn->protoVersion.features.contains(WorkerProto::featureAddToStoreFromBase))
+        return std::nullopt;
+
+    conn->to << WorkerProto::Op::AddToStoreFromBase << name;
+    WorkerProto::write(*this, *conn, base);
+    conn->to << method.renderWithAlgo(hashAlgo);
+    WorkerProto::write(*this, *conn, references);
+    conn->to << repair;
+    conn.withFramedSink([&](Sink & sink) {
+        sink << replacements.size();
+        for (auto & [path, source] : replacements) {
+            sink << path.abs() << static_cast<bool>(source);
+            if (source)
+                dumpPath(*source, sink, FileSerialisationMethod::NixArchive, defaultPathFilter);
+        }
+    });
+    bool supported;
+    conn->from >> supported;
+    if (!supported)
+        return std::nullopt;
+    auto storePath = WorkerProto::Serialise<StorePath>::read(*this, *conn);
     invalidatePathInfoCacheFor(storePath);
     return storePath;
 }

@@ -4,8 +4,59 @@
 #include "nix/store/profiles.hh"
 #include "nix/expr/eval.hh"
 #include "nix/expr/eval-settings.hh"
+#include "nix/util/abstract-setting-to-json.hh"
+#include "nix/util/config-impl.hh"
+
+#include <nlohmann/json.hpp>
 
 namespace nix {
+
+template<>
+EvalCompilerMode BaseSetting<EvalCompilerMode>::parse(const std::string & str) const
+{
+    if (str == "off")
+        return EvalCompilerMode::off;
+    if (str == "bytecode")
+        return EvalCompilerMode::bytecode;
+    if (str == "jit")
+        return EvalCompilerMode::jit;
+    if (str == "auto")
+        return EvalCompilerMode::auto_;
+    throw UsageError("option '%s' has invalid value '%s'", name, str);
+}
+
+template<>
+struct BaseSetting<EvalCompilerMode>::trait
+{
+    static constexpr bool appendable = false;
+};
+
+template<>
+std::string BaseSetting<EvalCompilerMode>::to_string() const
+{
+    switch (value) {
+    case EvalCompilerMode::off:
+        return "off";
+    case EvalCompilerMode::bytecode:
+        return "bytecode";
+    case EvalCompilerMode::jit:
+        return "jit";
+    case EvalCompilerMode::auto_:
+        return "auto";
+    }
+    unreachable();
+}
+
+NLOHMANN_JSON_SERIALIZE_ENUM(
+    EvalCompilerMode,
+    {
+        {EvalCompilerMode::off, "off"},
+        {EvalCompilerMode::bytecode, "bytecode"},
+        {EvalCompilerMode::jit, "jit"},
+        {EvalCompilerMode::auto_, "auto"},
+    });
+
+template class BaseSetting<EvalCompilerMode>;
 
 void EvalSettings::anchor() {}
 

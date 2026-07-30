@@ -25,6 +25,7 @@
 
 #include <memory>
 #include <new>
+#include <future>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -1185,6 +1186,118 @@ StorePath LocalStore::addToStoreFromDump(
     RepairFlag repair)
 {
     return addToStoreFromDump(source0, name, dumpMethod, hashMethod, hashAlgo, references, repair, false);
+}
+
+namespace {
+
+void cloneStoreTree(const std::filesystem::path & from, const std::filesystem::path & to)
+{
+    auto status = std::filesystem::symlink_status(from);
+    if (std::filesystem::is_directory(status)) {
+        std::filesystem::create_directory(to);
+        for (auto & entry : DirectoryIterator(from))
+            cloneStoreTree(entry.path(), to / entry.path().filename());
+        canonicaliseTimestampAndPermissions(to);
+    } else if (std::filesystem::is_regular_file(status)) {
+        std::filesystem::create_hard_link(from, to);
+    } else if (std::filesystem::is_symlink(status)) {
+        std::filesystem::create_symlink(std::filesystem::read_symlink(from), to);
+    } else {
+        throw Error("file %s has an unsupported type", PathFmt(from));
+    }
+}
+
+} // namespace
+
+std::optional<StorePath> LocalStore::addToStoreFromBase(
+    std::string_view name,
+    const StorePath & base,
+    const std::map<CanonPath, std::optional<SourcePath>> & replacements,
+    ContentAddressMethod method,
+    HashAlgorithm hashAlgo,
+    const StorePathSet & references,
+    RepairFlag repair)
+{
+    if (method.getFileIngestionMethod() != FileIngestionMethod::NixArchive || hashAlgo != HashAlgorithm::SHA256)
+        return std::nullopt;
+
+    auto baseInfo = queryPathInfo(base);
+    auto basePath = toRealPath(baseInfo->path);
+
+    auto [tempDir, tempDirFd] = createTempDirInStore();
+    AutoDelete delTempDir(tempDir);
+    auto tempPath = tempDir / "x";
+    auto baseAccessor = makeFSSourceAccessor(basePath);
+    for (auto & [replacementPath, source] : replacements) {
+        auto oldStatus = baseAccessor->maybeLstat(replacementPath);
+        if (!oldStatus || oldStatus->type == SourceAccessor::tDirectory)
+            return std::nullopt;
+        if (source && source->lstat().type == SourceAccessor::tDirectory)
+            return std::nullopt;
+    }
+
+    auto clone = std::async(std::launch::async, [&]() { cloneStoreTree(basePath, tempPath); });
+    auto narHash = hashPath(
+        SourcePath(makeRewritingSourceAccessor(baseAccessor, replacements)),
+        FileSerialisationMethod::NixArchive,
+        HashAlgorithm::SHA256);
+    clone.get();
+
+    RestoreSink sink{config->getLocalSettings().fsyncStorePaths};
+    sink.dstPath = tempPath;
+    sink.dirFd = AutoCloseFD{::open(tempPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    if (!sink.dirFd)
+        throw SysError("opening incremental store path root '%s'", PathFmt(tempPath));
+    for (auto & [replacementPath, source] : replacements) {
+        if (replacementPath.isRoot())
+            return std::nullopt;
+        auto destination = tempPath / replacementPath.rel();
+        auto parent = destination.parent_path();
+        for (auto current = tempPath; current != parent;) {
+            auto relative = parent.lexically_relative(current);
+            current /= *relative.begin();
+            if (!std::filesystem::is_directory(std::filesystem::symlink_status(current)))
+                throw Error("replacement path '%s' has a non-directory parent", replacementPath);
+        }
+        std::filesystem::permissions(parent, std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
+        Finally canonicaliseParent([&]() { canonicaliseTimestampAndPermissions(parent); });
+        deletePath(destination);
+        if (source) {
+            copyRecursive(*source->accessor, source->path, sink, replacementPath);
+            canonicalisePathMetaData(destination, {NIX_WHEN_SUPPORT_ACLS(config->getLocalSettings().ignoredAcls)});
+        }
+    }
+
+    auto ca = ContentAddressWithReferences::fromParts(
+        method,
+        narHash.hash,
+        {
+            .others = references,
+            .self = false,
+        });
+    auto info = ValidPathInfo::makeFromCA(*this, name, std::move(ca), narHash.hash);
+    info.narSize = narHash.numBytesDigested;
+
+    addTempRoot(info.path);
+    if (repair || !isValidPath(info.path)) {
+        auto realPath = toRealPath(info.path);
+        PathLocks outputLock({realPath});
+        if (repair || !isValidPathUncached(info.path)) {
+            deletePath(realPath);
+            autoGC();
+            moveFile(tempPath, realPath);
+            if (config->getLocalSettings().fsyncStorePaths) {
+                recursiveSync(realPath);
+                syncParent(realPath);
+            }
+            registerValidPath(info);
+        } else {
+            invalidatePathInfoCacheFor(info.path);
+        }
+        outputLock.setDeletion(true);
+    }
+
+    return info.path;
 }
 
 StorePath LocalStore::addToStoreFromDump(

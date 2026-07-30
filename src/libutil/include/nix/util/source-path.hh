@@ -117,6 +117,13 @@ struct SourcePath
     friend class std::hash<nix::SourcePath>;
 };
 
+/**
+ * Present `base` with a small set of existing non-directory entries replaced
+ * or removed. Directory membership is updated for removals.
+ */
+ref<SourceAccessor>
+makeRewritingSourceAccessor(ref<SourceAccessor> base, std::map<CanonPath, std::optional<SourcePath>> replacements);
+
 std::ostream & operator<<(std::ostream & str, const SourcePath & path);
 
 inline std::size_t hash_value(const SourcePath & path)

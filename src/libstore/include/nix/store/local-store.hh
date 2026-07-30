@@ -304,6 +304,15 @@ public:
         const StorePathSet & references,
         RepairFlag repair) override;
 
+    std::optional<StorePath> addToStoreFromBase(
+        std::string_view name,
+        const StorePath & base,
+        const std::map<CanonPath, std::optional<SourcePath>> & replacements,
+        ContentAddressMethod method,
+        HashAlgorithm hashAlgo,
+        const StorePathSet & references,
+        RepairFlag repair) override;
+
     // Designed to be used from RestrictedStore,
     // allows filtering the references while scanning.
     // Not an entirely separate function in order to reduce duplication

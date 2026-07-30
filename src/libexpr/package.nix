@@ -15,6 +15,7 @@
   nlohmann_json,
   toml11,
   libcpuid,
+  llvmPackages,
 
   # Configuration Options
 
@@ -30,6 +31,9 @@
   # Temporarily disabled on Windows because the `GC_throw_bad_alloc`
   # symbol is missing during linking.
   enableGC ? !stdenv.hostPlatform.isWindows,
+
+  # Build the experimental LLVM ORC native evaluator tier.
+  enableLLVMJit ? false,
 }:
 
 let
@@ -61,12 +65,14 @@ mkMesonLibrary (finalAttrs: {
     bison
     flex
     cmake
-  ];
+  ]
+  ++ lib.optional enableLLVMJit llvmPackages.llvm.dev;
 
   buildInputs = [
     toml11
   ]
-  ++ lib.optional stdenv.hostPlatform.isx86_64 libcpuid;
+  ++ lib.optional stdenv.hostPlatform.isx86_64 libcpuid
+  ++ lib.optional enableLLVMJit llvmPackages.llvm;
 
   propagatedBuildInputs = [
     nix-util
@@ -79,6 +85,7 @@ mkMesonLibrary (finalAttrs: {
 
   mesonFlags = [
     (lib.mesonEnable "gc" enableGC)
+    (lib.mesonEnable "llvm-jit" enableLLVMJit)
   ];
 
   meta = {

@@ -2,7 +2,9 @@
 #include <gtest/gtest.h>
 
 #include "nix/expr/eval.hh"
+#include "nix/expr/jit.hh"
 #include "nix/expr/tests/libexpr.hh"
+#include "nix/util/file-system.hh"
 
 namespace nix {
 
@@ -149,6 +151,166 @@ TEST(nix_isAllowedURI, non_scheme_colon)
 
 class EvalStateTest : public LibExprTest
 {};
+
+class BytecodeEvalTest : public LibExprTest
+{
+public:
+    BytecodeEvalTest()
+        : LibExprTest(openStore("dummy://"), [](bool & readOnlyMode) {
+            EvalSettings settings{readOnlyMode};
+            settings.nixPath = {};
+            settings.evalCompilerMode = EvalCompilerMode::bytecode;
+            settings.evalCompilerCache = false;
+            return settings;
+        })
+    {
+    }
+};
+
+TEST_F(BytecodeEvalTest, evaluatesLazyControlFlow)
+{
+    auto value = eval(R"(
+      let
+        map = f: xs:
+          if xs == [] then []
+          else [ (f (builtins.head xs)) ] ++ map f (builtins.tail xs);
+      in map (x: x + 1) [ 1 2 3 ]
+    )");
+
+    ASSERT_THAT(value, IsListOfSize(3));
+    auto list = value.listView();
+    for (size_t i = 0; i < list.size(); ++i) {
+        state.forceValue(*list[i], noPos);
+        ASSERT_THAT(*list[i], IsIntEq(static_cast<NixInt::Inner>(i + 2)));
+    }
+}
+
+TEST_F(BytecodeEvalTest, preservesDirectAttrSetSyntax)
+{
+    auto expr = state.parseExprFromString("{ answer = 42; }", state.rootPath(CanonPath::root));
+    ASSERT_TRUE(expr->isDirectAttrSet());
+    ASSERT_TRUE(expr->isTrivialExpr());
+}
+
+TEST_F(BytecodeEvalTest, recordsCompilerStatistics)
+{
+    auto value = eval("if true then 1 else 2");
+    ASSERT_THAT(value, IsIntEq(1));
+    ASSERT_GT(state.bytecodeStatistics.programs, 0);
+    ASSERT_GT(state.bytecodeStatistics.instructions, 0);
+}
+
+TEST_F(BytecodeEvalTest, jitsHotControlFlowWhenAvailable)
+{
+    if (!bytecodeJitAvailable())
+        GTEST_SKIP() << "LLVM evaluator JIT is not enabled";
+    state.bytecodeJit = std::make_unique<BytecodeJit>();
+    auto value = eval("let f = n: if n == 0 then true else f (n - 1); in f 64");
+    ASSERT_THAT(value, IsTrue());
+    ASSERT_GT(state.bytecodeStatistics.jitCompilations, 0);
+}
+
+TEST_F(BytecodeEvalTest, jittedImplicationPreservesShortCircuiting)
+{
+    if (!bytecodeJitAvailable())
+        GTEST_SKIP() << "LLVM evaluator JIT is not enabled";
+    state.bytecodeJit = std::make_unique<BytecodeJit>();
+    auto value = eval(R"(
+      let f = n:
+        if n == 0 then true
+        else (false -> throw "the implication RHS must stay lazy") && f (n - 1);
+      in f 64
+    )");
+    ASSERT_THAT(value, IsTrue());
+}
+
+TEST(EvalCompilerSettings, parsesMode)
+{
+    bool readOnly = true;
+    EvalSettings settings{readOnly};
+    ASSERT_TRUE(settings.set("eval-compiler", "bytecode"));
+    ASSERT_EQ(settings.evalCompilerMode.get(), EvalCompilerMode::bytecode);
+}
+
+TEST_F(EvalStateTest, incrementallyReevaluatesChangedImport)
+{
+    auto directory = createTempDir();
+    AutoDelete cleanup(directory, true);
+    auto imported = directory / "value.nix";
+    writeFile(imported, R"("before")");
+
+    state.enableIncrementalEvaluation();
+    auto expr = state.parseExprFromString(fmt("import %s", imported.string()), state.rootPath(CanonPath::root));
+    auto value = expr->maybeThunk(state, state.baseEnv);
+    state.forceValue(*value, noPos);
+    ASSERT_THAT(*value, IsStringEq("before"));
+
+    writeFile(imported, R"("after")");
+    std::set<std::filesystem::path> changes{imported};
+    state.invalidateFileCache(changes);
+    state.invalidateIncrementalValues(changes, true);
+    state.forceValue(*value, noPos);
+
+    ASSERT_THAT(*value, IsStringEq("after"));
+}
+
+TEST_F(EvalStateTest, boundsIncrementalValueRetention)
+{
+    auto directory = createTempDir();
+    AutoDelete cleanup(directory, true);
+    auto imported = directory / "value.nix";
+    writeFile(imported, R"("value")");
+
+    state.enableIncrementalEvaluation(true, 0);
+    auto expr = state.parseExprFromString(fmt("import %s", imported.string()), state.rootPath(CanonPath::root));
+    auto value = expr->maybeThunk(state, state.baseEnv);
+    state.forceValue(*value, noPos);
+
+    ASSERT_THAT(*value, IsStringEq("value"));
+    ASSERT_TRUE(state.incrementalValueRetentionOverflowed());
+    ASSERT_EQ(state.getIncrementalValueCount(), 0);
+}
+
+TEST_F(EvalStateTest, boundsIncrementalRetentionByHeapSize)
+{
+    if (state.evaluatorHeapSize() == 0)
+        GTEST_SKIP() << "heap watermark is only available with Boehm GC";
+
+    auto directory = createTempDir();
+    AutoDelete cleanup(directory, true);
+    auto imported = directory / "value.nix";
+    writeFile(imported, R"("value")");
+
+    state.enableIncrementalEvaluation(true, std::numeric_limits<size_t>::max(), 1);
+    auto expr = state.parseExprFromString(fmt("import %s", imported.string()), state.rootPath(CanonPath::root));
+    auto value = expr->maybeThunk(state, state.baseEnv);
+    state.forceValue(*value, noPos);
+
+    ASSERT_THAT(*value, IsStringEq("value"));
+    ASSERT_TRUE(state.incrementalValueRetentionOverflowed());
+    ASSERT_TRUE(state.incrementalRetentionMemoryExceeded());
+    ASSERT_EQ(state.getIncrementalValueCount(), 0);
+}
+
+TEST_F(EvalStateTest, mapsStoreCopiedImportDependenciesBackToTheirSource)
+{
+    auto directory = createTempDir();
+    AutoDelete cleanup(directory, true);
+    auto imported = directory / "value.nix";
+    writeFile(imported, R"("value")");
+
+    state.enableIncrementalEvaluation();
+    NixStringContext context;
+    auto stored = state.copyPathToStore(context, state.rootPath(CanonPath(directory.string())));
+    auto storedFile = state.rootPath(CanonPath(state.store->printStorePath(stored)) / "value.nix");
+
+    EvalDependencies dependencies;
+    auto previous = state.beginCollectingEvalDependencies(dependencies);
+    state.recordEvalDependency(storedFile, EvalDependencyKind::Import);
+    state.endCollectingEvalDependencies(previous);
+
+    EXPECT_TRUE(dependencies.paths.contains(EvalDependency{EvalDependencyKind::Import, imported}));
+}
 
 TEST_F(EvalStateTest, getBuiltins_ok)
 {

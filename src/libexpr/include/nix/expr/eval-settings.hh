@@ -8,6 +8,10 @@
 
 namespace nix {
 
+enum struct EvalCompilerMode { off, bytecode, jit, auto_ };
+
+NIX_DECLARE_CONFIG_SERIALISER(EvalCompilerMode)
+
 class EvalState;
 struct PrimOp;
 
@@ -300,6 +304,40 @@ public:
           Use `0` to sample the stack after each function call.
           See [`eval-profiler`](#conf-eval-profiler).
         )"};
+
+    Setting<EvalCompilerMode> evalCompilerMode{
+        this,
+        EvalCompilerMode::off,
+        "eval-compiler",
+        R"(
+          Selects the experimental Nix expression execution engine.
+
+          * `off` uses the tree-walking interpreter.
+          * `bytecode` compiles bound expressions to evaluator bytecode.
+          * `jit` enables the native tier when this build supports it.
+          * `auto` selects the fastest compiler available in this build.
+        )"};
+
+    Setting<bool> evalCompilerCache{
+        this,
+        true,
+        "eval-compiler-cache",
+        "Whether the experimental evaluator compiler may use its persistent artifact cache."};
+
+    Setting<uint64_t> evalCompilerCacheSize{
+        this,
+        2ULL * 1024 * 1024 * 1024,
+        "eval-compiler-cache-size",
+        "Maximum size in bytes of the experimental evaluator compiler cache."};
+
+    Setting<std::filesystem::path> evalCompilerStatsFile{
+        this, {}, "eval-compiler-stats-file", "Optional path for experimental evaluator compiler statistics."};
+
+    Setting<bool> evalCompilerFallback{
+        this,
+        true,
+        "eval-compiler-fallback",
+        "Allow the experimental evaluator compiler to fall back to the interpreter."};
 
     Setting<bool> useEvalCache{
         this,
